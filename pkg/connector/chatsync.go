@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -161,11 +162,17 @@ func (s *SignalClient) syncChats(ctx context.Context, cancel context.CancelFunc)
 			groupID := types.GroupIdentifier(base64.StdEncoding.EncodeToString(rawGroupID[:]))
 			groupInfo, err := s.getGroupInfo(ctx, groupID, dest.Group.GetSnapshot().GetVersion(), chat)
 			if err != nil {
-				zerolog.Ctx(ctx).Err(err).
+				// Like for the groups that I left, which the server no longer
+				// shows me.
+				zerolog.Ctx(ctx).Warn().Err(err).
 					Uint64("recipient_id", recipient.Id).
 					Stringer("group_id", groupID).
-					Msg("Failed to get full group info")
-				continue
+					Msg("Failed to get full group info, using the backup's snapshot")
+				groupInfo, err = s.wrapGroupInfo(ctx, s.backupGroup(groupID, dest.Group), chat)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Stringer("group_id", groupID).Msg("Failed to wrap the backup's group info")
+					continue
+				}
 			}
 			resyncEvt.PortalKey = s.makePortalKey(string(groupID))
 			resyncEvt.ChatInfo = groupInfo
@@ -207,4 +214,57 @@ func (s *SignalClient) resumeBackfill(ctx context.Context, portal *bridgev2.Port
 		return
 	}
 	portal.Internal().DoForwardBackfill(portal.Log.WithContext(ctx), s.UserLogin, last, nil)
+}
+
+// backupGroup is the group as the backup's snapshot has it, with me in it, so
+// that I can read its history.
+func (s *SignalClient) backupGroup(groupID types.GroupIdentifier, group *backuppb.Group) *signalmeow.Group {
+	snapshot := group.GetSnapshot()
+	info := &signalmeow.Group{
+		GroupMasterKey:               types.SerializedGroupMasterKey(base64.StdEncoding.EncodeToString(group.GetMasterKey())),
+		GroupIdentifier:              groupID,
+		Title:                        snapshot.GetTitle().GetTitle(),
+		AvatarPath:                   snapshot.GetAvatarUrl(),
+		Description:                  snapshot.GetDescription().GetDescriptionText(),
+		AnnouncementsOnly:            snapshot.GetAnnouncementsOnly(),
+		Terminated:                   snapshot.GetTerminated(),
+		Revision:                     snapshot.GetVersion(),
+		DisappearingMessagesDuration: snapshot.GetDisappearingMessagesTimer().GetDisappearingMessagesDuration(),
+	}
+	if access := snapshot.GetAccessControl(); access != nil {
+		info.AccessControl = &signalmeow.GroupAccessControl{
+			Members:           signalmeow.AccessControl(access.GetMembers()),
+			AddFromInviteLink: signalmeow.AccessControl(access.GetAddFromInviteLink()),
+			Attributes:        signalmeow.AccessControl(access.GetAttributes()),
+		}
+	}
+	for _, member := range snapshot.GetMembers() {
+		info.Members = append(info.Members, &signalmeow.GroupMember{
+			ACI:              tryCastUUID(member.GetUserId()),
+			Role:             signalmeow.GroupMemberRole(member.GetRole()),
+			JoinedAtRevision: member.GetJoinedAtVersion(),
+		})
+	}
+	for _, pending := range snapshot.GetMembersPendingProfileKey() {
+		serviceID, err := libsignalgo.ServiceIDFromBytes(pending.GetMember().GetUserId())
+		if err != nil {
+			continue
+		}
+		info.PendingMembers = append(info.PendingMembers, &signalmeow.PendingMember{
+			ServiceID:     serviceID,
+			Role:          signalmeow.GroupMemberRole(pending.GetMember().GetRole()),
+			AddedByUserID: tryCastUUID(pending.GetAddedByUserId()),
+			Timestamp:     pending.GetTimestamp(),
+		})
+	}
+	for _, requesting := range snapshot.GetMembersPendingAdminApproval() {
+		info.RequestingMembers = append(info.RequestingMembers, &signalmeow.RequestingMember{
+			ACI:       tryCastUUID(requesting.GetUserId()),
+			Timestamp: requesting.GetTimestamp(),
+		})
+	}
+	if !slices.ContainsFunc(info.Members, func(member *signalmeow.GroupMember) bool { return member.ACI == s.Client.Store.ACI }) {
+		info.Members = append(info.Members, &signalmeow.GroupMember{ACI: s.Client.Store.ACI, Role: signalmeow.GroupMember_DEFAULT})
+	}
+	return info
 }
