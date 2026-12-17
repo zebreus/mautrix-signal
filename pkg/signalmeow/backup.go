@@ -208,8 +208,11 @@ func (acp *archiveChunkProcessor) processFrame(frame *backuppb.Frame) error {
 	case *backuppb.Frame_ChatItem:
 		switch item.ChatItem.Item.(type) {
 		case *backuppb.ChatItem_DirectStoryReplyMessage, *backuppb.ChatItem_UpdateMessage, nil:
-			if item.ChatItem.GetUpdateMessage().GetPollTerminate() != nil {
-				break
+			switch item.ChatItem.GetUpdateMessage().GetUpdate().(type) {
+			case *backuppb.ChatUpdateMessage_GroupChange, *backuppb.ChatUpdateMessage_ExpirationTimerChange,
+				*backuppb.ChatUpdateMessage_IndividualCall, *backuppb.ChatUpdateMessage_GroupCall,
+				*backuppb.ChatUpdateMessage_PollTerminate, *backuppb.ChatUpdateMessage_PinMessage:
+				return acp.cli.Store.BackupStore.AddBackupChatItem(acp.ctx, item.ChatItem)
 			}
 			zerolog.Ctx(acp.ctx).Debug().
 				Uint64("chat_id", item.ChatItem.ChatId).

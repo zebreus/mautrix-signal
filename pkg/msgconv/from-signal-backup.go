@@ -109,11 +109,11 @@ func BackupToDataMessage(ci *backuppb.ChatItem, attMap AttachmentMap) (*signalpb
 		}
 	case *backuppb.ChatItem_ViewOnceMessage:
 		reactions = ti.ViewOnceMessage.Reactions
-		if ti.ViewOnceMessage.Attachment == nil {
-			// TODO handle some other way?
-			return nil, reactions
-		}
 		dm.IsViewOnce = ptr.Ptr(true)
+		if ti.ViewOnceMessage.Attachment == nil {
+			// The message was viewed.
+			break
+		}
 		var clientUUID uuid.UUID
 		if len(ti.ViewOnceMessage.Attachment.ClientUuid) == 16 {
 			clientUUID = uuid.UUID(ti.ViewOnceMessage.Attachment.ClientUuid)

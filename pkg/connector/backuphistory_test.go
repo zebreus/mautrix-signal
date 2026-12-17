@@ -1,7 +1,9 @@
 package connector
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -9,9 +11,15 @@ import (
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-signal/pkg/msgconv"
+	"go.mau.fi/mautrix-signal/pkg/signalid"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 )
 
 func text(body string) *backuppb.ChatItem_StandardMessage {
@@ -103,4 +111,84 @@ func TestBackupHistory(t *testing.T) {
 		{acis[alice], 400, "edit third"},
 		{acis[alice], 500, "end"},
 	}, got)
+}
+
+func update(u *backuppb.ChatUpdateMessage) *backuppb.ChatItem_UpdateMessage {
+	return &backuppb.ChatItem_UpdateMessage{UpdateMessage: u}
+}
+
+func TestBackupHistoryConvert(t *testing.T) {
+	const self, alice = 1, 2
+	acis := map[uint64]uuid.UUID{self: uuid.New(), alice: uuid.New()}
+	portal := &bridgev2.Portal{Portal: &database.Portal{}}
+	portal.Disappear = database.DisappearingSetting{Type: event.DisappearingTypeAfterRead, Timer: 24 * time.Hour}
+	s := &SignalClient{
+		Main:   &SignalConnector{Bridge: &bridgev2.Bridge{}, MsgConv: &msgconv.MessageConverter{}},
+		Client: &signalmeow.Client{Store: &store.Device{DeviceData: store.DeviceData{ACI: acis[self]}}},
+	}
+	edited := &backuppb.ChatItem{AuthorId: alice, DateSent: 300, Item: text("second"), Revisions: []*backuppb.ChatItem{
+		{AuthorId: alice, DateSent: 200, Item: text("first")},
+	}}
+	h, err := s.newBackupHistory(portal, []*backuppb.ChatItem{edited}, func(id uint64) (uuid.UUID, error) { return acis[id], nil })
+	require.NoError(t, err)
+
+	viewOnce := &backuppb.ChatItem_ViewOnceMessage{ViewOnceMessage: &backuppb.ViewOnceMessage{}}
+	for _, test := range []struct {
+		item    *backuppb.ChatItem
+		body    string
+		replyTo networkid.MessageID
+	}{
+		{&backuppb.ChatItem{AuthorId: alice, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_PollTerminate{PollTerminate: &backuppb.PollTerminateUpdate{}},
+		})}, "", ""},
+		{&backuppb.ChatItem{AuthorId: alice, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_SimpleUpdate{SimpleUpdate: &backuppb.SimpleChatUpdate{}},
+		})}, "", ""},
+		{&backuppb.ChatItem{AuthorId: alice, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_ExpirationTimerChange{
+				ExpirationTimerChange: &backuppb.ExpirationTimerChatUpdate{ExpiresInMs: 24 * 60 * 60 * 1000},
+			},
+		})}, "Set the disappearing message timer to 1 day", ""},
+		{&backuppb.ChatItem{AuthorId: self, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_PinMessage{PinMessage: &backuppb.PinMessageUpdate{TargetSentTimestamp: 300, AuthorId: alice}},
+		})}, "Pinned a message", signalid.MakeMessageID(acis[alice], 200)},
+		{&backuppb.ChatItem{AuthorId: alice, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_IndividualCall{IndividualCall: &backuppb.IndividualCall{
+				Type: backuppb.IndividualCall_VIDEO_CALL, State: backuppb.IndividualCall_MISSED,
+			}},
+		})}, "Missed video call", ""},
+		{&backuppb.ChatItem{AuthorId: self, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_IndividualCall{IndividualCall: &backuppb.IndividualCall{
+				Direction: backuppb.IndividualCall_OUTGOING, State: backuppb.IndividualCall_NOT_ACCEPTED,
+			}},
+		})}, "Unanswered voice call", ""},
+		{&backuppb.ChatItem{AuthorId: self, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_GroupChange{GroupChange: &backuppb.GroupChangeChatUpdate{
+				Updates: []*backuppb.GroupChangeChatUpdate_Update{
+					{Update: &backuppb.GroupChangeChatUpdate_Update_GroupV2MigrationUpdate{GroupV2MigrationUpdate: &backuppb.GroupV2MigrationUpdate{}}},
+					{Update: &backuppb.GroupChangeChatUpdate_Update_GroupV2MigrationDroppedMembersUpdate{
+						GroupV2MigrationDroppedMembersUpdate: &backuppb.GroupV2MigrationDroppedMembersUpdate{DroppedMembersCount: 2},
+					}},
+				},
+			}},
+		})}, "This group was upgraded to a New Group. 2 members couldn't be added to the New Group and have been removed.", ""},
+		{&backuppb.ChatItem{AuthorId: alice, Item: &backuppb.ChatItem_RemoteDeletedMessage{RemoteDeletedMessage: &backuppb.RemoteDeletedMessage{}}},
+			"This message was deleted.", ""},
+		{&backuppb.ChatItem{AuthorId: alice, Item: viewOnce}, "View-once media is no longer available.", ""},
+		{&backuppb.ChatItem{AuthorId: self, Item: viewOnce}, "Sent a view-once message.", ""},
+	} {
+		cm, _, err := h.convert(context.Background(), test.item, acis[test.item.AuthorId], make(msgconv.AttachmentMap))
+		require.NoError(t, err)
+		if test.body == "" {
+			assert.Nil(t, cm)
+			continue
+		}
+		require.Len(t, cm.Parts, 1)
+		assert.Equal(t, test.body, cm.Parts[0].Content.Body)
+		assert.Equal(t, event.MsgNotice, cm.Parts[0].Content.MsgType)
+		assert.False(t, cm.Parts[0].DontBridge)
+		if test.replyTo != "" {
+			assert.Equal(t, test.replyTo, cm.ReplyTo.MessageID)
+		}
+	}
 }

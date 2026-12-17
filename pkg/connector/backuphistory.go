@@ -3,10 +3,13 @@ package connector
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-signal/pkg/msgconv"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
@@ -14,10 +17,10 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 )
 
-// backupHistory is what a backup has besides messages and reactions: earlier versions of edited
-// messages, poll votes and poll ends. These refer to messages that only exist once the backfill
-// has sent them, so they are kept as the live events that Signal would have sent, and replayed
-// through the live event handlers after the backfill.
+// backupHistory converts the items of a backup the way the bridge converts live messages and events.
+// Earlier versions of edited messages, poll votes and poll ends refer to messages that only exist
+// once the backfill has sent them, so they are kept as the live events that Signal would have
+// sent, and replayed through the live event handlers after the backfill.
 type backupHistory struct {
 	s      *SignalClient
 	portal *bridgev2.Portal
@@ -130,22 +133,84 @@ func (h *backupHistory) add(sender uuid.UUID, sent uint64, content signalpb.Chat
 	})
 }
 
-// quote returns the quote of a message as Signal sends it live. It refers to the version of the
-// quoted message that the backfill sends.
+// convert converts an item the way the bridge converts the same message or event live. Items that
+// are part of the history convert to nil.
+func (h *backupHistory) convert(
+	ctx context.Context, item *backuppb.ChatItem, sender uuid.UUID, attMap msgconv.AttachmentMap,
+) (*bridgev2.ConvertedMessage, []*backuppb.Reaction, error) {
+	var dm *signalpb.DataMessage
+	var reactions []*backuppb.Reaction
+	update := item.GetUpdateMessage()
+	switch {
+	case update.GetPollTerminate() != nil:
+		return nil, nil, nil
+	case update.GetExpirationTimerChange() != nil:
+		dm = &signalpb.DataMessage{
+			Flags:       ptr.Ptr(uint32(signalpb.DataMessage_EXPIRATION_TIMER_UPDATE)),
+			ExpireTimer: ptr.Ptr(uint32(update.GetExpirationTimerChange().ExpiresInMs / 1000)),
+		}
+	case update.GetPinMessage() != nil:
+		pin := update.GetPinMessage()
+		author, sent, err := h.target(pin.AuthorId, pin.TargetSentTimestamp)
+		if err != nil {
+			return nil, nil, err
+		}
+		dm = &signalpb.DataMessage{
+			PinMessage: &signalpb.DataMessage_PinMessage{TargetAuthorAciBinary: author[:], TargetSentTimestamp: &sent},
+		}
+	case update != nil:
+		text, err := h.describe(ctx, update)
+		return notice(text), nil, err
+	case item.GetRemoteDeletedMessage() != nil:
+		return notice("This message was deleted."), nil, nil
+	case item.GetAdminDeletedMessage() != nil:
+		admin, err := h.recipientName(ctx, item.GetAdminDeletedMessage().AdminId)
+		return notice(fmt.Sprintf("This message was deleted by %s.", admin)), nil, err
+	default:
+		dm, reactions = msgconv.BackupToDataMessage(item, attMap)
+		if dm == nil {
+			return nil, nil, nil
+		}
+		var err error
+		dm.Quote, err = h.quote(item)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return h.s.Main.MsgConv.ToMatrix(ctx, h.s.Client, h.portal, sender, h.s.Main.Bridge.Bot, dm, attMap), reactions, nil
+}
+
+func notice(text string) *bridgev2.ConvertedMessage {
+	if text == "" {
+		return nil
+	}
+	return &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{
+		Type:    event.EventMessage,
+		Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text},
+	}}}
+}
+
+// quote returns the quote of a message as Signal sends it live.
 func (h *backupHistory) quote(item *backuppb.ChatItem) (*signalpb.DataMessage_Quote, error) {
 	quote := item.GetStandardMessage().GetQuote()
 	if quote.GetTargetSentTimestamp() == 0 {
 		return nil, nil
 	}
-	author, err := h.getACI(quote.AuthorId)
+	author, sent, err := h.target(quote.AuthorId, quote.GetTargetSentTimestamp())
 	if err != nil || author == uuid.Nil {
 		return nil, err
 	}
-	sent := quote.GetTargetSentTimestamp()
-	if first, ok := h.firstSent[backupVersion{quote.AuthorId, sent}]; ok {
+	return &signalpb.DataMessage_Quote{Id: &sent, AuthorAciBinary: author[:]}, nil
+}
+
+// target returns the author of a message that another message refers to, and when the version of
+// it that the backfill sends was sent.
+func (h *backupHistory) target(authorID, sent uint64) (uuid.UUID, uint64, error) {
+	if first, ok := h.firstSent[backupVersion{authorID, sent}]; ok {
 		sent = first
 	}
-	return &signalpb.DataMessage_Quote{Id: &sent, AuthorAciBinary: author[:]}, nil
+	author, err := h.getACI(authorID)
+	return author, sent, err
 }
 
 // replay hands the history to the live event handlers in the order it happened. The backfill calls
