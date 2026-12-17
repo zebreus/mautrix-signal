@@ -107,6 +107,10 @@ func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 		}
 		return uuid.Nil, nil
 	}
+	history, err := s.newBackupHistory(params.Portal, items, getRecipientACI)
+	if err != nil {
+		return nil, err
+	}
 	var prevStreamOrder int64
 	findNextStreamOrder := func(i int) int64 {
 		for ; i < len(items); i++ {
@@ -118,6 +122,10 @@ func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 		return time.Now().UnixMilli()
 	}
 	for i, item := range items {
+		// Poll ends, the only updates in the backup store, are part of the history.
+		if item.GetUpdateMessage() != nil {
+			continue
+		}
 		var streamOrder int64
 		switch dt := item.DirectionalDetails.(type) {
 		case *backuppb.ChatItem_Incoming:
@@ -147,6 +155,10 @@ func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 		dm, reactions := msgconv.BackupToDataMessage(item, attMap)
 		if dm == nil {
 			continue
+		}
+		dm.Quote, err = history.quote(item)
+		if err != nil {
+			return nil, err
 		}
 		cm := s.Main.MsgConv.ToMatrix(ctx, s.Client, params.Portal, senderACI, s.Main.Bridge.Bot, dm, attMap)
 		convertedReactions := make([]*bridgev2.BackfillReaction, 0, len(reactions))
@@ -186,6 +198,7 @@ func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 		ReadUpTo:         readUpTo,
 		ApproxTotalCount: chat.TotalMessages,
 		CompleteCallback: func() {
+			history.replay(ctx)
 			// When reaching the last backwards backfill batch, delete the chat from the backup store.
 			// If backwards backfilling isn't enabled, delete immediately after the first backfill request.
 			if (!params.Forward && len(items) < params.Count) || !s.Main.Bridge.Config.Backfill.Queue.AnyEnabled() {

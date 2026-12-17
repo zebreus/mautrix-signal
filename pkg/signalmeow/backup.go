@@ -208,6 +208,9 @@ func (acp *archiveChunkProcessor) processFrame(frame *backuppb.Frame) error {
 	case *backuppb.Frame_ChatItem:
 		switch item.ChatItem.Item.(type) {
 		case *backuppb.ChatItem_DirectStoryReplyMessage, *backuppb.ChatItem_UpdateMessage, nil:
+			if item.ChatItem.GetUpdateMessage().GetPollTerminate() != nil {
+				break
+			}
 			zerolog.Ctx(acp.ctx).Debug().
 				Uint64("chat_id", item.ChatItem.ChatId).
 				Uint64("message_id", item.ChatItem.DateSent).
