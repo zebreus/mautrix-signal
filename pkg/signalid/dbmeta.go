@@ -35,6 +35,8 @@ type MessageMetadata struct {
 	ContainsAttachments bool              `json:"contains_attachments,omitempty"`
 	MatrixPollOptionIDs []string          `json:"matrix_poll_option_ids,omitempty"`
 	VoteCount           map[string]uint32 `json:"vote_count,omitempty"`
+	// The part is a notice that the attachment failed, which a later backup can bring back.
+	AttachmentFailed bool `json:"attachment_failed,omitempty"`
 }
 
 type UserLoginMetadata struct {

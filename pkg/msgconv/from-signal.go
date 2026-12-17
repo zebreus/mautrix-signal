@@ -224,9 +224,11 @@ func (mc *MessageConverter) ToMatrix(
 	cm.MergeCaption()
 	for i, part := range cm.Parts {
 		part.ID = signalid.MakeMessagePartID(i)
+		failed, _ := part.DBMetadata.(*signalid.MessageMetadata)
 		meta := &signalid.MessageMetadata{
 			ContainsAttachments: ContainsAttachments(dm),
 			ViewOnce:            dm.GetIsViewOnce(),
+			AttachmentFailed:    failed != nil && failed.AttachmentFailed,
 		}
 		if meta.ViewOnce {
 			meta.ContainsAttachments = part.Content.BeeperViewLimited != nil
@@ -484,6 +486,7 @@ func (mc *MessageConverter) convertAttachmentToMatrix(ctx context.Context, index
 					MsgType: event.MsgNotice,
 					Body:    fmt.Sprintf("Attachment no longer available %s", att.GetFileName()),
 				},
+				DBMetadata: &signalid.MessageMetadata{AttachmentFailed: true},
 			}
 		} else if errors.Is(err, ErrBackupNotSupported) {
 			return &bridgev2.ConvertedMessagePart{
@@ -492,6 +495,7 @@ func (mc *MessageConverter) convertAttachmentToMatrix(ctx context.Context, index
 					MsgType: event.MsgNotice,
 					Body:    "Downloading attachments from backup is not yet supported",
 				},
+				DBMetadata: &signalid.MessageMetadata{AttachmentFailed: true},
 			}
 		}
 		zerolog.Ctx(ctx).Err(err).Int("attachment_index", index).Msg("Failed to handle attachment")
@@ -501,6 +505,7 @@ func (mc *MessageConverter) convertAttachmentToMatrix(ctx context.Context, index
 				MsgType: event.MsgNotice,
 				Body:    fmt.Sprintf("Failed to handle attachment %s: %v", att.GetFileName(), err),
 			},
+			DBMetadata: &signalid.MessageMetadata{AttachmentFailed: true},
 		}
 	}
 	return part

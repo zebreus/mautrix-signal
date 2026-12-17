@@ -43,6 +43,38 @@ func tryCastUUID(b []byte) uuid.UUID {
 	return uuid.Nil
 }
 
+// backupRecipientACIs looks up the ACIs of the backup's recipients by their IDs in the backup. It
+// returns uuid.Nil for those without one.
+func (s *SignalClient) backupRecipientACIs(ctx context.Context) func(id uint64) (uuid.UUID, error) {
+	recipientMap := make(map[uint64]*backuppb.Recipient)
+	return func(id uint64) (uuid.UUID, error) {
+		recipient, ok := recipientMap[id]
+		if !ok {
+			var err error
+			recipient, err = s.Client.Store.BackupStore.GetBackupRecipient(ctx, id)
+			if err != nil {
+				return uuid.Nil, fmt.Errorf("failed to get recipient %d: %w", id, err)
+			} else if len(recipient.GetContact().GetAci()) != 16 && recipient.GetSelf() == nil {
+				zerolog.Ctx(ctx).Warn().
+					Uint64("recipient_id", id).
+					Type("recipient_type", recipient.GetDestination()).
+					Msg("ACI not found for recipient")
+			}
+			recipientMap[id] = recipient
+		}
+
+		switch dest := recipient.Destination.(type) {
+		case *backuppb.Recipient_Self:
+			return s.Client.Store.ACI, nil
+		case *backuppb.Recipient_Contact:
+			if len(dest.Contact.GetAci()) == 16 {
+				return uuid.UUID(dest.Contact.GetAci()), nil
+			}
+		}
+		return uuid.Nil, nil
+	}
+}
+
 func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if !s.IsLoggedIn() {
 		return nil, bridgev2.ErrNotLoggedIn
@@ -81,32 +113,7 @@ func (s *SignalClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 	var readUpTo time.Time
 	convertedMessages := make([]*bridgev2.BackfillMessage, 0, len(items))
 	attMap := make(msgconv.AttachmentMap)
-	recipientMap := make(map[uint64]*backuppb.Recipient)
-	getRecipientACI := func(id uint64) (uuid.UUID, error) {
-		recipient, ok := recipientMap[id]
-		if !ok {
-			recipient, err = s.Client.Store.BackupStore.GetBackupRecipient(ctx, id)
-			if err != nil {
-				return uuid.Nil, fmt.Errorf("failed to get recipient %d: %w", id, err)
-			} else if len(recipient.GetContact().GetAci()) != 16 && recipient.GetSelf() == nil {
-				zerolog.Ctx(ctx).Warn().
-					Uint64("recipient_id", id).
-					Type("recipient_type", recipient.GetDestination()).
-					Msg("ACI not found for recipient")
-			}
-			recipientMap[id] = recipient
-		}
-
-		switch dest := recipient.Destination.(type) {
-		case *backuppb.Recipient_Self:
-			return s.Client.Store.ACI, nil
-		case *backuppb.Recipient_Contact:
-			if len(dest.Contact.GetAci()) == 16 {
-				return uuid.UUID(dest.Contact.GetAci()), nil
-			}
-		}
-		return uuid.Nil, nil
-	}
+	getRecipientACI := s.backupRecipientACIs(ctx)
 	history, err := s.newBackupHistory(params.Portal, items, getRecipientACI)
 	if err != nil {
 		return nil, err

@@ -20,15 +20,19 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/msgconv"
 	"go.mau.fi/mautrix-signal/pkg/signalid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
@@ -208,12 +212,85 @@ func (s *SignalClient) syncChats(ctx context.Context, cancel context.CancelFunc)
 // from the backup that is already on Matrix. Messages that came in live since
 // then don't stop it.
 func (s *SignalClient) resumeBackfill(ctx context.Context, portal *bridgev2.Portal, chat *store.BackupChat) {
+	if err := s.retryAttachments(ctx, portal, chat); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to retry attachments")
+	}
 	last, err := s.Main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, portal.PortalKey, time.UnixMilli(int64(chat.LatestMessageID)))
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get last backfilled message")
 		return
 	}
 	portal.Internal().DoForwardBackfill(portal.Log.WithContext(ctx), s.UserLogin, last, nil)
+}
+
+// retryAttachments converts the messages again whose attachments failed, with the pointers of the
+// new backup, and edits them on Matrix with the attachments that work now.
+func (s *SignalClient) retryAttachments(ctx context.Context, portal *bridgev2.Portal, chat *store.BackupChat) error {
+	failed := make(map[networkid.MessageID][]*database.Message)
+	err := s.Main.Bridge.DB.Message.IterPortalMessages(ctx, portal.PortalKey).Iter(func(part *database.Message) (bool, error) {
+		if part.Metadata.(*signalid.MessageMetadata).AttachmentFailed {
+			failed[part.ID] = append(failed[part.ID], part)
+		}
+		return true, nil
+	})
+	if err != nil || len(failed) == 0 {
+		return err
+	}
+	items, err := s.Client.Store.BackupStore.GetBackupChatItems(ctx, chat.Id, time.Time{}, false, math.MaxInt32)
+	if err != nil {
+		return err
+	}
+	getACI := s.backupRecipientACIs(ctx)
+	history, err := s.newBackupHistory(portal, items, getACI)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		sender, err := getACI(item.AuthorId)
+		if err != nil {
+			return err
+		}
+		parts := failed[signalid.MakeMessageID(sender, item.DateSent)]
+		if len(parts) == 0 {
+			continue
+		}
+		cm, _, err := history.convert(ctx, item, sender, make(msgconv.AttachmentMap))
+		if err != nil {
+			return err
+		} else if cm == nil {
+			continue
+		}
+		edit := &bridgev2.ConvertedEdit{}
+		for _, part := range parts {
+			i := slices.IndexFunc(cm.Parts, func(converted *bridgev2.ConvertedMessagePart) bool { return converted.ID == part.PartID })
+			if i < 0 {
+				continue
+			}
+			if meta, ok := cm.Parts[i].DBMetadata.(*signalid.MessageMetadata); ok && !meta.AttachmentFailed {
+				edit.ModifiedParts = append(edit.ModifiedParts, cm.Parts[i].ToEditPart(part))
+			}
+		}
+		zerolog.Ctx(ctx).Info().
+			Str("message_id", string(parts[0].ID)).
+			Int("failed_parts", len(parts)).
+			Int("fixed_parts", len(edit.ModifiedParts)).
+			Msg("Retried failed attachments")
+		if len(edit.ModifiedParts) > 0 {
+			s.UserLogin.QueueRemoteEvent(&simplevent.Message[*bridgev2.ConvertedEdit]{
+				EventMeta: simplevent.EventMeta{
+					Type:      bridgev2.RemoteEventEdit,
+					PortalKey: portal.PortalKey,
+					Sender:    s.makeEventSender(sender),
+				},
+				TargetMessage: parts[0].ID,
+				Data:          edit,
+				ConvertEditFunc: func(_ context.Context, _ *bridgev2.Portal, _ bridgev2.MatrixAPI, _ []*database.Message, edit *bridgev2.ConvertedEdit) (*bridgev2.ConvertedEdit, error) {
+					return edit, nil
+				},
+			})
+		}
+	}
+	return nil
 }
 
 // backupGroup is the group as the backup's snapshot has it, with me in it, so

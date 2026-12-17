@@ -242,3 +242,31 @@ func TestBackupHistoryReceipts(t *testing.T) {
 		acis[bob]:   signalid.MakeMessageID(acis[self], 100),
 	}, got)
 }
+
+// Failed attachments are marked, so that a later backup can bring them back.
+func TestBackupHistoryMarksFailedAttachments(t *testing.T) {
+	alice := uuid.New()
+	s := &SignalClient{
+		Main:   &SignalConnector{Bridge: &bridgev2.Bridge{}, MsgConv: &msgconv.MessageConverter{}},
+		Client: &signalmeow.Client{Store: &store.Device{}},
+	}
+	h, err := s.newBackupHistory(&bridgev2.Portal{Portal: &database.Portal{}}, nil, func(uint64) (uuid.UUID, error) { return alice, nil })
+	require.NoError(t, err)
+	withAttachment := &backuppb.ChatItem{Item: &backuppb.ChatItem_StandardMessage{StandardMessage: &backuppb.StandardMessage{
+		Text: &backuppb.Text{Body: "caption"},
+		// Not on the transit CDN anymore.
+		Attachments: []*backuppb.MessageAttachment{{Pointer: &backuppb.FilePointer{LocatorInfo: &backuppb.FilePointer_LocatorInfo{}}}},
+	}}}
+	for _, test := range []struct {
+		item   *backuppb.ChatItem
+		failed bool
+	}{
+		{withAttachment, true},
+		{&backuppb.ChatItem{Item: text("hi")}, false},
+	} {
+		cm, _, err := h.convert(context.Background(), test.item, alice, make(msgconv.AttachmentMap))
+		require.NoError(t, err)
+		require.Len(t, cm.Parts, 1)
+		assert.Equal(t, test.failed, cm.Parts[0].DBMetadata.(*signalid.MessageMetadata).AttachmentFailed)
+	}
+}
