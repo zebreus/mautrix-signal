@@ -39,7 +39,6 @@ import (
 
 var defaultPL = 0
 var moderatorPL = 50
-var terminatedPL = 100
 
 func roleToPL(role signalmeow.GroupMemberRole) *int {
 	switch role {
@@ -52,18 +51,6 @@ func roleToPL(role signalmeow.GroupMemberRole) *int {
 	}
 }
 
-func applyAnnouncementsOnly(plc *bridgev2.PowerLevelOverrides, announcementsOnly bool) {
-	if announcementsOnly {
-		plc.EventsDefault = &moderatorPL
-	} else {
-		plc.EventsDefault = &defaultPL
-	}
-	plc.Events[event.EventReaction] = defaultPL
-	plc.Events[event.EventRedaction] = defaultPL
-	plc.Events[event.EventUnstablePollResponse] = defaultPL
-	plc.Events[event.EventEncrypted] = defaultPL
-}
-
 func applyAttributesAccess(plc *bridgev2.PowerLevelOverrides, attributeAccess signalmeow.AccessControl) {
 	attributePL := defaultPL
 	if attributeAccess == signalmeow.AccessControl_ADMINISTRATOR {
@@ -73,21 +60,6 @@ func applyAttributesAccess(plc *bridgev2.PowerLevelOverrides, attributeAccess si
 	plc.Events[event.StateRoomAvatar] = attributePL
 	plc.Events[event.StateTopic] = attributePL
 	plc.Events[event.StateBeeperDisappearingTimer] = attributePL
-}
-
-func applyTerminated(plc *bridgev2.PowerLevelOverrides) {
-	plc.EventsDefault = &terminatedPL
-	plc.StateDefault = &terminatedPL
-	plc.Invite = &terminatedPL
-	plc.Kick = &terminatedPL
-	plc.Ban = &terminatedPL
-	plc.Redact = &terminatedPL
-	for _, evtType := range []event.Type{
-		event.EventReaction, event.EventRedaction, event.EventUnstablePollResponse, event.EventEncrypted, event.StatePowerLevels, event.StateRoomName,
-		event.StateRoomAvatar, event.StateTopic, event.StateBeeperDisappearingTimer,
-	} {
-		plc.Events[evtType] = terminatedPL
-	}
 }
 
 func applyMembersAccess(plc *bridgev2.PowerLevelOverrides, memberAccess signalmeow.AccessControl) {
@@ -136,15 +108,14 @@ func (s *SignalClient) wrapGroupInfo(ctx context.Context, groupInfo *signalmeow.
 		},
 		ExcludeChangesFromTimeline: true,
 	}
-	applyAnnouncementsOnly(members.PowerLevels, groupInfo.AnnouncementsOnly)
+	// Announcements-only and ended groups don't restrict sending on Matrix,
+	// like bans below: the backfill sends the messages from before as their
+	// senders.
 	joinRule := event.JoinRuleInvite
 	if groupInfo.AccessControl != nil {
 		applyAttributesAccess(members.PowerLevels, groupInfo.AccessControl.Attributes)
 		applyMembersAccess(members.PowerLevels, groupInfo.AccessControl.Members)
 		joinRule = inviteLinkToJoinRule(groupInfo.AccessControl.AddFromInviteLink)
-	}
-	if groupInfo.Terminated {
-		applyTerminated(members.PowerLevels)
 	}
 	for _, member := range groupInfo.RequestingMembers {
 		members.MemberMap.Set(bridgev2.ChatMember{
@@ -281,22 +252,13 @@ func (s *SignalClient) groupChangeToChatInfoChange(ctx context.Context, groupID 
 	}
 
 	var pls *bridgev2.PowerLevelOverrides
-	if groupChange.ModifyAnnouncementsOnly != nil ||
-		groupChange.ModifyAttributesAccess != nil ||
-		groupChange.ModifyMemberAccess != nil ||
-		groupChange.TerminateGroup {
+	if groupChange.ModifyAttributesAccess != nil || groupChange.ModifyMemberAccess != nil {
 		pls = &bridgev2.PowerLevelOverrides{Events: make(map[event.Type]int)}
-		if groupChange.ModifyAnnouncementsOnly != nil {
-			applyAnnouncementsOnly(pls, *groupChange.ModifyAnnouncementsOnly)
-		}
 		if groupChange.ModifyAttributesAccess != nil {
 			applyAttributesAccess(pls, *groupChange.ModifyAttributesAccess)
 		}
 		if groupChange.ModifyMemberAccess != nil {
 			applyMembersAccess(pls, *groupChange.ModifyMemberAccess)
-		}
-		if groupChange.TerminateGroup {
-			applyTerminated(pls)
 		}
 	}
 	if groupChange.ModifyAddFromInviteLinkAccess != nil {
