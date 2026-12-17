@@ -202,3 +202,43 @@ func TestBackupHistoryConvert(t *testing.T) {
 	assert.Equal(t, event.MsgText, cm.Parts[0].Content.MsgType)
 	assert.Equal(t, "nice", cm.Parts[0].Content.Body)
 }
+
+func TestBackupHistoryReceipts(t *testing.T) {
+	const self, alice, bob = 1, 2, 3
+	acis := map[uint64]uuid.UUID{self: uuid.New(), alice: uuid.New(), bob: uuid.New()}
+	portal := &bridgev2.Portal{Portal: &database.Portal{}}
+	portal.ID = "chat"
+	s := &SignalClient{Client: &signalmeow.Client{Store: &store.Device{DeviceData: store.DeviceData{ACI: acis[self]}}}}
+	outgoing := func(statuses ...*backuppb.SendStatus) *backuppb.ChatItem_Outgoing {
+		return &backuppb.ChatItem_Outgoing{Outgoing: &backuppb.ChatItem_OutgoingMessageDetails{SendStatus: statuses}}
+	}
+	read := &backuppb.SendStatus_Read_{Read: &backuppb.SendStatus_Read{}}
+	viewed := &backuppb.SendStatus_Viewed_{Viewed: &backuppb.SendStatus_Viewed{}}
+	delivered := &backuppb.SendStatus_Delivered_{Delivered: &backuppb.SendStatus_Delivered{}}
+
+	items := []*backuppb.ChatItem{
+		// Sent under the timestamp of its first version.
+		{AuthorId: self, DateSent: 300, Item: text("edited"), Revisions: []*backuppb.ChatItem{{AuthorId: self, DateSent: 200, Item: text("first")}},
+			DirectionalDetails: outgoing(&backuppb.SendStatus{RecipientId: alice, DeliveryStatus: read}, &backuppb.SendStatus{RecipientId: bob, DeliveryStatus: delivered})},
+		{AuthorId: self, DateSent: 100, Item: text("older"),
+			DirectionalDetails: outgoing(&backuppb.SendStatus{RecipientId: alice, DeliveryStatus: read}, &backuppb.SendStatus{RecipientId: bob, DeliveryStatus: viewed})},
+		// Not a message that can be read.
+		{AuthorId: self, DateSent: 400, Item: update(&backuppb.ChatUpdateMessage{
+			Update: &backuppb.ChatUpdateMessage_PollTerminate{PollTerminate: &backuppb.PollTerminateUpdate{}},
+		}), DirectionalDetails: outgoing(&backuppb.SendStatus{RecipientId: alice, DeliveryStatus: read})},
+	}
+	h, err := s.newBackupHistory(portal, items, func(id uint64) (uuid.UUID, error) { return acis[id], nil })
+	require.NoError(t, err)
+
+	got := make(map[uuid.UUID]networkid.MessageID)
+	for reader, receipt := range h.receipts {
+		assert.Equal(t, bridgev2.RemoteEventReadReceipt, receipt.GetType())
+		assert.Equal(t, portal.PortalKey, receipt.GetPortalKey())
+		assert.Equal(t, signalid.MakeUserID(reader), receipt.GetSender().Sender)
+		got[reader] = receipt.GetLastReceiptTarget()
+	}
+	assert.Equal(t, map[uuid.UUID]networkid.MessageID{
+		acis[alice]: signalid.MakeMessageID(acis[self], 200),
+		acis[bob]:   signalid.MakeMessageID(acis[self], 100),
+	}, got)
+}

@@ -5,22 +5,25 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-signal/pkg/msgconv"
+	"go.mau.fi/mautrix-signal/pkg/signalid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 )
 
 // backupHistory converts the items of a backup the way the bridge converts live messages and events.
-// Earlier versions of edited messages, poll votes and poll ends refer to messages that only exist
-// once the backfill has sent them, so they are kept as the live events that Signal would have
-// sent, and replayed through the live event handlers after the backfill.
+// Earlier versions of edited messages, poll votes, poll ends and read receipts refer to messages
+// that only exist once the backfill has sent them, so they are kept as the live events that Signal
+// would have sent, and replayed through the live event handlers after the backfill.
 type backupHistory struct {
 	s      *SignalClient
 	portal *bridgev2.Portal
@@ -28,6 +31,8 @@ type backupHistory struct {
 	// The timestamp of the first version of each version of an edited message.
 	firstSent map[backupVersion]uint64
 	events    []*Bv2ChatEvent
+	// The receipt of each recipient of outgoing messages for the newest message that they read.
+	receipts map[uuid.UUID]*Bv2Receipt
 }
 
 type backupVersion struct {
@@ -40,7 +45,10 @@ type backupVersion struct {
 func (s *SignalClient) newBackupHistory(
 	portal *bridgev2.Portal, items []*backuppb.ChatItem, getACI func(uint64) (uuid.UUID, error),
 ) (*backupHistory, error) {
-	h := &backupHistory{s: s, portal: portal, getACI: getACI, firstSent: make(map[backupVersion]uint64)}
+	h := &backupHistory{
+		s: s, portal: portal, getACI: getACI,
+		firstSent: make(map[backupVersion]uint64), receipts: make(map[uuid.UUID]*Bv2Receipt),
+	}
 	for i, item := range items {
 		author, err := getACI(item.AuthorId)
 		if err != nil {
@@ -58,6 +66,8 @@ func (s *SignalClient) newBackupHistory(
 			items[i] = h.addEdits(author, item)
 		}
 		if err != nil {
+			return nil, err
+		} else if err = h.addReceipts(item); err != nil {
 			return nil, err
 		}
 	}
@@ -112,6 +122,41 @@ func (h *backupHistory) addVotes(author uuid.UUID, pollSent uint64, poll *backup
 			return err
 		} else if voter != uuid.Nil {
 			h.add(voter, pollSent+1, &signalpb.DataMessage{PollVote: votes[voterID]})
+		}
+	}
+	return nil
+}
+
+// addReceipts keeps the receipts of the recipients of an outgoing message that read it, unless they
+// read a newer message. Matrix only has the newest receipt of each user.
+func (h *backupHistory) addReceipts(item *backuppb.ChatItem) error {
+	statuses := item.GetOutgoing().GetSendStatus()
+	if len(statuses) == 0 || item.GetUpdateMessage() != nil {
+		return nil
+	}
+	author, sent, err := h.target(item.AuthorId, item.DateSent)
+	if err != nil {
+		return err
+	}
+	msgID := signalid.MakeMessageID(author, sent)
+	msgTS := time.UnixMilli(int64(sent))
+	for _, status := range statuses {
+		if status.GetRead() == nil && status.GetViewed() == nil {
+			continue
+		}
+		reader, err := h.getACI(status.RecipientId)
+		if err != nil {
+			return err
+		} else if receipt := h.receipts[reader]; reader == uuid.Nil || (receipt != nil && !receipt.LastTS.Before(msgTS)) {
+			continue
+		}
+		h.receipts[reader] = &Bv2Receipt{
+			Type:   signalpb.ReceiptMessage_READ,
+			Chat:   h.portal.PortalKey,
+			Sender: h.s.makeEventSender(reader),
+			LastTS: msgTS,
+			LastID: msgID,
+			IDs:    []networkid.MessageID{msgID},
 		}
 	}
 	return nil
@@ -222,5 +267,8 @@ func (h *backupHistory) replay(ctx context.Context) {
 	})
 	for _, evt := range h.events {
 		h.portal.Internal().HandleRemoteEvent(ctx, h.s.UserLogin, evt.GetType(), evt)
+	}
+	for _, receipt := range h.receipts {
+		h.portal.Internal().HandleRemoteEvent(ctx, h.s.UserLogin, receipt.GetType(), receipt)
 	}
 }
