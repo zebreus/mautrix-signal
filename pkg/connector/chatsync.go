@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 )
 
@@ -43,11 +44,10 @@ func (s *SignalClient) stopChatSync() {
 func (s *SignalClient) syncChats(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 
-	if s.UserLogin.Metadata.(*signalid.UserLoginMetadata).ChatsSynced {
-		return
-	}
-
-	if s.Client.Store.EphemeralBackupKey != nil {
+	// The chats stay in the backup store until all of their history is on
+	// Matrix, so syncing them again finishes backfills that a restart or an
+	// error stopped.
+	if !s.UserLogin.Metadata.(*signalid.UserLoginMetadata).ChatsSynced && s.Client.Store.EphemeralBackupKey != nil {
 		zerolog.Ctx(ctx).Info().Msg("Fetching transfer archive before syncing chats")
 		meta, err := s.Client.WaitForTransfer(ctx)
 		if errors.Is(err, signalmeow.ErrTransferTimedOut) {
@@ -181,7 +181,12 @@ func (s *SignalClient) syncChats(ctx context.Context, cancel context.CancelFunc)
 			}
 			continue
 		}
-		if !s.UserLogin.QueueRemoteEvent(resyncEvt).Success {
+		portal, err := s.Main.Bridge.GetExistingPortalByKey(ctx, resyncEvt.PortalKey)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to get portal for chat")
+		} else if portal != nil && portal.MXID != "" {
+			s.resumeBackfill(ctx, portal, chat)
+		} else if !s.UserLogin.QueueRemoteEvent(resyncEvt).Success {
 			return
 		}
 	}
@@ -190,4 +195,16 @@ func (s *SignalClient) syncChats(ctx context.Context, cancel context.CancelFunc)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login metadata after syncing chats")
 	}
+}
+
+// resumeBackfill sends the rest of the chat's history, after the last message
+// from the backup that is already on Matrix. Messages that came in live since
+// then don't stop it.
+func (s *SignalClient) resumeBackfill(ctx context.Context, portal *bridgev2.Portal, chat *store.BackupChat) {
+	last, err := s.Main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, portal.PortalKey, time.UnixMilli(int64(chat.LatestMessageID)))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get last backfilled message")
+		return
+	}
+	portal.Internal().DoForwardBackfill(portal.Log.WithContext(ctx), s.UserLogin, last, nil)
 }
