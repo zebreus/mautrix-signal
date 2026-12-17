@@ -191,4 +191,14 @@ func TestBackupHistoryConvert(t *testing.T) {
 			assert.Equal(t, test.replyTo, cm.ReplyTo.MessageID)
 		}
 	}
+
+	// Live, text replies to stories arrive as plain messages.
+	storyReply := &backuppb.ChatItem{AuthorId: alice, Item: &backuppb.ChatItem_DirectStoryReplyMessage{DirectStoryReplyMessage: &backuppb.DirectStoryReplyMessage{
+		Reply: &backuppb.DirectStoryReplyMessage_TextReply_{TextReply: &backuppb.DirectStoryReplyMessage_TextReply{Text: &backuppb.Text{Body: "nice"}}},
+	}}}
+	cm, _, err := h.convert(context.Background(), storyReply, acis[alice], make(msgconv.AttachmentMap))
+	require.NoError(t, err)
+	require.Len(t, cm.Parts, 1)
+	assert.Equal(t, event.MsgText, cm.Parts[0].Content.MsgType)
+	assert.Equal(t, "nice", cm.Parts[0].Content.Body)
 }

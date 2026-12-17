@@ -208,24 +208,32 @@ func (acp *archiveChunkProcessor) processFrame(frame *backuppb.Frame) error {
 	case *backuppb.Frame_ChatItem:
 		switch item.ChatItem.Item.(type) {
 		case *backuppb.ChatItem_DirectStoryReplyMessage, *backuppb.ChatItem_UpdateMessage, nil:
-			switch item.ChatItem.GetUpdateMessage().GetUpdate().(type) {
-			case *backuppb.ChatUpdateMessage_GroupChange, *backuppb.ChatUpdateMessage_ExpirationTimerChange,
-				*backuppb.ChatUpdateMessage_IndividualCall, *backuppb.ChatUpdateMessage_GroupCall,
-				*backuppb.ChatUpdateMessage_PollTerminate, *backuppb.ChatUpdateMessage_PinMessage:
-				return acp.cli.Store.BackupStore.AddBackupChatItem(acp.ctx, item.ChatItem)
+			if !isBridged(item.ChatItem) {
+				zerolog.Ctx(acp.ctx).Debug().
+					Uint64("chat_id", item.ChatItem.ChatId).
+					Uint64("message_id", item.ChatItem.DateSent).
+					Type("frame_type", item).
+					Msg("Not saving unsupported chat item type")
+				return nil
 			}
-			zerolog.Ctx(acp.ctx).Debug().
-				Uint64("chat_id", item.ChatItem.ChatId).
-				Uint64("message_id", item.ChatItem.DateSent).
-				Type("frame_type", item).
-				Msg("Not saving unsupported chat item type")
-			return nil
 		}
 		return acp.cli.Store.BackupStore.AddBackupChatItem(acp.ctx, item.ChatItem)
 	default:
 		zerolog.Ctx(acp.ctx).Debug().Type("frame_type", item).Msg("Ignoring backup frame")
 		return nil
 	}
+}
+
+// isBridged tells whether the bridge has anything to show for an update or a reply to a story. Emoji
+// replies to stories are reactions to stories, which the bridge doesn't bridge.
+func isBridged(item *backuppb.ChatItem) bool {
+	switch item.GetUpdateMessage().GetUpdate().(type) {
+	case *backuppb.ChatUpdateMessage_GroupChange, *backuppb.ChatUpdateMessage_ExpirationTimerChange,
+		*backuppb.ChatUpdateMessage_IndividualCall, *backuppb.ChatUpdateMessage_GroupCall,
+		*backuppb.ChatUpdateMessage_PollTerminate, *backuppb.ChatUpdateMessage_PinMessage:
+		return true
+	}
+	return item.GetDirectStoryReplyMessage().GetTextReply() != nil
 }
 
 func (cli *Client) deriveTransferKeys() (aesKey, hmacKey [32]byte, err error) {

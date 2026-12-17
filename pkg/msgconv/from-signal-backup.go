@@ -69,6 +69,17 @@ func BackupToDataMessage(ci *backuppb.ChatItem, attMap AttachmentMap) (*signalpb
 		dm.Preview = exslices.CastFunc(ti.StandardMessage.LinkPreview, func(from *backuppb.LinkPreview) *signalpb.Preview {
 			return backupToSignalLinkPreview(from, attMap)
 		})
+	case *backuppb.ChatItem_DirectStoryReplyMessage:
+		// Live, the bridge doesn't know stories and bridges text replies to them as plain messages.
+		reactions = ti.DirectStoryReplyMessage.Reactions
+		reply := ti.DirectStoryReplyMessage.GetTextReply()
+		if text := reply.GetText(); text != nil {
+			dm.Body = &text.Body
+			dm.BodyRanges = slices.DeleteFunc(exslices.CastFunc(text.BodyRanges, backupToSignalBodyRange), deleteNil)
+		}
+		if reply.GetLongText() != nil {
+			dm.Attachments = []*signalpb.AttachmentPointer{backupToSignalAttachment(reply.LongText, 0, uuid.New(), attMap)}
+		}
 	case *backuppb.ChatItem_ContactMessage:
 		reactions = ti.ContactMessage.Reactions
 		dm.Contact = []*signalpb.DataMessage_Contact{backupToSignalContact(ti.ContactMessage.Contact, attMap)}
