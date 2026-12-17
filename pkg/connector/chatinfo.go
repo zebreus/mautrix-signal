@@ -123,6 +123,13 @@ func (s *SignalClient) contactToUserInfo(ctx context.Context, contact *types.Rec
 	if username != "" {
 		ui.Identifiers = append(ui.Identifiers, "signal:"+username)
 	}
+	// What they say about themselves, as custom fields of the ghost's Matrix profile. Empty ones
+	// are removed.
+	if !contact.Profile.FetchedAt.IsZero() {
+		ui.ExtraProfile = *new(database.ExtraProfile).
+			With("us.zebre.about", orNil(contact.Profile.About)).
+			With("us.zebre.about_emoji", orNil(contact.Profile.AboutEmoji))
+	}
 	name := s.Main.Config.FormatDisplayname(contact, username)
 	ui.Name = &name
 	contactAvatarID := networkid.AvatarID("hash:" + contact.ContactAvatar.Hash)
@@ -572,4 +579,12 @@ func makeAvatarPathID(avatarPath string) networkid.AvatarID {
 		return ""
 	}
 	return networkid.AvatarID("path:" + avatarPath)
+}
+
+// orNil is nil for an empty string, which removes a profile field.
+func orNil(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
