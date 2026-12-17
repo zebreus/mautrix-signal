@@ -128,7 +128,7 @@ func (s *SignalClient) getGroupInfo(ctx context.Context, groupID types.GroupIden
 func (s *SignalClient) wrapGroupInfo(ctx context.Context, groupInfo *signalmeow.Group, backupChat *store.BackupChat) (*bridgev2.ChatInfo, error) {
 	members := &bridgev2.ChatMemberList{
 		IsFull:    true,
-		MemberMap: make(map[networkid.UserID]bridgev2.ChatMember, len(groupInfo.Members)+len(groupInfo.PendingMembers)+len(groupInfo.RequestingMembers)+len(groupInfo.BannedMembers)),
+		MemberMap: make(map[networkid.UserID]bridgev2.ChatMember, len(groupInfo.Members)+len(groupInfo.PendingMembers)+len(groupInfo.RequestingMembers)),
 		PowerLevels: &bridgev2.PowerLevelOverrides{
 			Events: map[event.Type]int{
 				event.StatePowerLevels: moderatorPL,
@@ -166,11 +166,8 @@ func (s *SignalClient) wrapGroupInfo(ctx context.Context, groupInfo *signalmeow.
 			Membership:  event.MembershipJoin,
 		})
 	}
-	for _, member := range groupInfo.BannedMembers {
-		s.addChatMemberWithACIQuery(ctx, members.MemberMap, member.ServiceID, bridgev2.ChatMember{
-			Membership: event.MembershipBan,
-		})
-	}
+	// Bans aren't bridged: banned ghosts couldn't send the messages that they
+	// wrote before, when they get backfilled.
 	if backupChat == nil {
 		var err error
 		// TODO allow using backup chat for data too instead of asking server?
@@ -340,17 +337,6 @@ func (s *SignalClient) groupChangeToChatInfoChange(ctx context.Context, groupID 
 			EventSender:    s.makeEventSender(*memberACI),
 			Membership:     event.MembershipLeave,
 			PrevMembership: event.MembershipJoin,
-		})
-	}
-	for _, memberServiceID := range groupChange.DeleteBannedMembers {
-		s.addChatMemberWithACIQuery(ctx, mc, *memberServiceID, bridgev2.ChatMember{
-			Membership:     event.MembershipLeave,
-			PrevMembership: event.MembershipBan,
-		})
-	}
-	for _, member := range groupChange.AddBannedMembers {
-		s.addChatMemberWithACIQuery(ctx, mc, member.ServiceID, bridgev2.ChatMember{
-			Membership: event.MembershipBan,
 		})
 	}
 	for _, member := range groupChange.PromotePendingMembers {
