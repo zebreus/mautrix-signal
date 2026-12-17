@@ -825,7 +825,7 @@ func (mc *MessageConverter) convertPollCreateToMatrix(create *signalpb.DataMessa
 func (mc *MessageConverter) convertPollTerminateToMatrix(ctx context.Context, senderACI uuid.UUID, terminate *signalpb.DataMessage_PollTerminate) *bridgev2.ConvertedMessagePart {
 	pollMessageID := signalid.MakeMessageID(senderACI, terminate.GetTargetSentTimestamp())
 	pollMessage, err := mc.Bridge.DB.Message.GetPartByID(ctx, getPortal(ctx).Receiver, pollMessageID, "")
-	if err != nil {
+	if err != nil || pollMessage == nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get poll terminate target message")
 		return &bridgev2.ConvertedMessagePart{
 			Type:       event.EventUnstablePollEnd,
