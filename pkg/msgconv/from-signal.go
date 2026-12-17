@@ -272,7 +272,7 @@ func (mc *MessageConverter) ConvertDisappearingTimerChangeToMatrix(
 				"backfill":   isBackfill,
 			},
 		},
-		DontBridge: setting == portal.Disappear,
+		DontBridge: !isBackfill && setting == portal.Disappear,
 	}
 	if isBackfill {
 		return part
