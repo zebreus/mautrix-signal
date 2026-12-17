@@ -37,7 +37,7 @@ func boolToInt(b bool) int {
 type AttachmentMap map[uuid.UUID]*backuppb.FilePointer_LocatorInfo
 
 func BackupToDataMessage(ci *backuppb.ChatItem, attMap AttachmentMap) (*signalpb.DataMessage, []*backuppb.Reaction) {
-	var dm signalpb.DataMessage
+	dm := signalpb.DataMessage{Timestamp: &ci.DateSent}
 	var reactions []*backuppb.Reaction
 	switch ti := ci.Item.(type) {
 	case *backuppb.ChatItem_StandardMessage:
