@@ -515,7 +515,10 @@ func (s *SignalClient) HandleMatrixRoomTopic(ctx context.Context, msg *bridgev2.
 }
 
 func (s *SignalClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
-	if msg.Type.IsSelf && msg.OrigSender != nil {
+	// Joining or leaving a room on Matrix doesn't change my membership on
+	// Signal. The inbox joins every room that it's invited to, also for
+	// invitations that I haven't accepted on my phone.
+	if msg.Type.IsSelf {
 		return nil, nil
 	}
 	var targetIntent bridgev2.MatrixAPI
